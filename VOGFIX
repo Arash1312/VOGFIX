@@ -1,0 +1,703 @@
+
+#!/usr/bin/env python3
+"""
+VOLTIX v1.0.0
+Cross-Platform System Monitoring Engine
+
+Features:
+- CPU utilization monitoring
+- RAM usage monitoring
+- Disk usage analysis
+- System load monitoring
+- Configurable performance alerts
+- Continuous monitoring mode
+- JSON report generation
+- Cross-platform support
+
+Requirements:
+    Python 3.10+
+    No external dependencies
+
+Usage:
+    python voltix.py
+    python voltix.py --watch
+    python voltix.py --watch --interval 3 --duration 60
+    python voltix.py --json report.json
+    python voltix.py --ram-limit 85 --disk-limit 90
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import time
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+VERSION = "1.0.0"
+
+
+def timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def format_bytes(value: int) -> str:
+    """Convert bytes into a readable size."""
+    size = float(value)
+
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            return f"{size:.2f} {unit}"
+        size /= 1024
+
+    return f"{size:.2f} TB"
+
+
+class CPUMonitor:
+    """Platform-aware CPU monitoring."""
+
+    def __init__(self):
+        self.previous = None
+        self.windows_previous = None
+
+    def _linux_counters(self) -> tuple[int, int] | None:
+        try:
+            with open("/proc/stat", encoding="utf-8") as file:
+                line = file.readline()
+
+            values = list(map(int, line.split()[1:]))
+
+            if len(values) < 4:
+                return None
+
+            idle = values[3] + (
+                values[4] if len(values) > 4 else 0
+            )
+
+            total = sum(values)
+
+            return total, idle
+
+        except (OSError, ValueError):
+            return None
+
+    def _windows_counters(self) -> tuple[int, int] | None:
+        class FILETIME(ctypes.Structure):
+            _fields_ = [
+                ("dwLowDateTime", ctypes.c_ulong),
+                ("dwHighDateTime", ctypes.c_ulong),
+            ]
+
+        def to_integer(value):
+            return (
+                value.dwHighDateTime << 32
+            ) | value.dwLowDateTime
+
+        idle = FILETIME()
+        kernel = FILETIME()
+        user = FILETIME()
+
+        try:
+            success = ctypes.windll.kernel32.GetSystemTimes(
+                ctypes.byref(idle),
+                ctypes.byref(kernel),
+                ctypes.byref(user),
+            )
+
+            if not success:
+                return None
+
+            idle_time = to_integer(idle)
+            kernel_time = to_integer(kernel)
+            user_time = to_integer(user)
+
+            return kernel_time + user_time, idle_time
+
+        except (AttributeError, OSError):
+            return None
+
+    def _mac_load(self) -> dict[str, Any]:
+        try:
+            loads = os.getloadavg()
+
+            return {
+                "load_average": {
+                    "1_minute": round(loads[0], 2),
+                    "5_minutes": round(loads[1], 2),
+                    "15_minutes": round(loads[2], 2),
+                },
+                "cpu_utilization": None,
+                "metric_note": (
+                    "Load average is not CPU utilization."
+                ),
+            }
+
+        except (AttributeError, OSError):
+            return {
+                "load_average": None,
+                "cpu_utilization": None,
+                "metric_note": "CPU metric unavailable.",
+            }
+
+    def sample(self) -> dict[str, Any]:
+        """Calculate CPU utilization between two samples."""
+        system = platform.system()
+
+        if system == "Linux":
+            current = self._linux_counters()
+
+        elif system == "Windows":
+            current = self._windows_counters()
+
+        elif system == "Darwin":
+            return self._mac_load()
+
+        else:
+            return {
+                "cpu_utilization": None,
+                "metric_note": "Unsupported operating system.",
+            }
+
+        if current is None:
+            return {
+                "cpu_utilization": None,
+                "metric_note": "CPU counters unavailable.",
+            }
+
+        if self.previous is None:
+            self.previous = current
+
+            return {
+                "cpu_utilization": None,
+                "metric_note": "Waiting for second CPU sample.",
+            }
+
+        previous_total, previous_idle = self.previous
+        current_total, current_idle = current
+
+        total_delta = current_total - previous_total
+        idle_delta = current_idle - previous_idle
+
+        self.previous = current
+
+        if total_delta <= 0:
+            return {
+                "cpu_utilization": None,
+                "metric_note": "Invalid CPU counter interval.",
+            }
+
+        usage = (
+            1 - idle_delta / total_delta
+        ) * 100
+
+        return {
+            "cpu_utilization": round(
+                max(0, min(100, usage)), 2
+            ),
+            "metric_note": "Measured from system CPU counters.",
+        }
+
+
+class MemoryMonitor:
+    """Read physical memory statistics."""
+
+    def _linux(self) -> dict[str, Any]:
+        values = {}
+
+        with open("/proc/meminfo", encoding="utf-8") as file:
+            for line in file:
+                key, value = line.split(":", 1)
+                values[key] = int(value.strip().split()[0]) * 1024
+
+        total = values["MemTotal"]
+        available = values.get(
+            "MemAvailable",
+            values.get("MemFree", 0),
+        )
+
+        return self._build(total, available)
+
+    def _windows(self) -> dict[str, Any]:
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        status = MEMORYSTATUSEX()
+        status.dwLength = ctypes.sizeof(status)
+
+        success = ctypes.windll.kernel32.GlobalMemoryStatusEx(
+            ctypes.byref(status)
+        )
+
+        if not success:
+            raise OSError("Unable to read Windows memory status.")
+
+        return self._build(
+            status.ullTotalPhys,
+            status.ullAvailPhys,
+        )
+
+    def _mac(self) -> dict[str, Any]:
+        output = subprocess.run(
+            ["vm_stat"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        ).stdout
+
+        total_output = subprocess.run(
+            ["sysctl", "-n", "hw.memsize"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        ).stdout
+
+        total = int(total_output.strip())
+
+        page_match = __import__("re").search(
+            r"page size of (\d+) bytes",
+            output,
+        )
+
+        if not page_match:
+            raise ValueError("Unable to detect memory page size.")
+
+        page_size = int(page_match.group(1))
+
+        pages = {}
+
+        for line in output.splitlines():
+            match = __import__("re").match(
+                r"([^:]+):\s+([\d.]+)",
+                line,
+            )
+
+            if match:
+                key = match.group(1).strip().lower()
+                value = int(float(match.group(2).replace(".", "")))
+                pages[key] = value
+
+        free_pages = pages.get("pages free", 0)
+        inactive_pages = pages.get("pages inactive", 0)
+        speculative_pages = pages.get("pages speculative", 0)
+
+        available = (
+            free_pages
+            + inactive_pages
+            + speculative_pages
+        ) * page_size
+
+        return self._build(total, available)
+
+    @staticmethod
+    def _build(
+        total: int,
+        available: int,
+    ) -> dict[str, Any]:
+        if total <= 0:
+            raise ValueError("Invalid total memory.")
+
+        available = max(0, min(total, available))
+        used = total - available
+
+        return {
+            "total_bytes": total,
+            "used_bytes": used,
+            "available_bytes": available,
+            "total": format_bytes(total),
+            "used": format_bytes(used),
+            "available": format_bytes(available),
+            "usage_percent": round(
+                used / total * 100, 2
+            ),
+        }
+
+    def sample(self) -> dict[str, Any]:
+        system = platform.system()
+
+        if system == "Linux":
+            return self._linux()
+
+        if system == "Windows":
+            return self._windows()
+
+        if system == "Darwin":
+            return self._mac()
+
+        raise OSError("Unsupported operating system.")
+
+
+class DiskMonitor:
+    """Monitor filesystem usage."""
+
+    def sample(self, path: str = ".") -> dict[str, Any]:
+        target = Path(path).resolve()
+
+        if not target.exists():
+            raise ValueError(
+                f"Disk target does not exist: {target}"
+            )
+
+        usage = shutil.disk_usage(target)
+
+        return {
+            "path": str(target),
+            "total_bytes": usage.total,
+            "used_bytes": usage.used,
+            "free_bytes": usage.free,
+            "total": format_bytes(usage.total),
+            "used": format_bytes(usage.used),
+            "free": format_bytes(usage.free),
+            "usage_percent": round(
+                usage.used / usage.total * 100, 2
+            ) if usage.total else 0,
+        }
+
+
+class Voltix:
+    """Main system monitoring engine."""
+
+    def __init__(
+        self,
+        ram_limit: float = 85,
+        disk_limit: float = 90,
+        cpu_limit: float = 90,
+    ):
+        self.cpu = CPUMonitor()
+        self.memory = MemoryMonitor()
+        self.disk = DiskMonitor()
+
+        self.limits = {
+            "cpu": cpu_limit,
+            "memory": ram_limit,
+            "disk": disk_limit,
+        }
+
+        self.history = []
+
+    def snapshot(self) -> dict[str, Any]:
+        """Collect a system snapshot."""
+        result = {
+            "timestamp": timestamp(),
+            "system": {
+                "platform": platform.platform(),
+                "architecture": platform.machine(),
+                "processor": platform.processor() or "Unknown",
+                "logical_cpus": os.cpu_count() or 1,
+                "python_version": platform.python_version(),
+            },
+            "cpu": self.cpu.sample(),
+        }
+
+        try:
+            result["memory"] = self.memory.sample()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            result["memory"] = {
+                "error": str(error)
+            }
+
+        try:
+            result["disk"] = self.disk.sample()
+        except (OSError, ValueError) as error:
+            result["disk"] = {
+                "error": str(error)
+            }
+
+        result["alerts"] = self.get_alerts(result)
+
+        self.history.append(result)
+
+        return result
+
+    def get_alerts(
+        self,
+        data: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Generate threshold-based alerts."""
+        alerts = []
+
+        metrics = {
+            "cpu": data.get("cpu", {}).get(
+                "cpu_utilization"
+            ),
+            "memory": data.get("memory", {}).get(
+                "usage_percent"
+            ),
+            "disk": data.get("disk", {}).get(
+                "usage_percent"
+            ),
+        }
+
+        for name, value in metrics.items():
+            if value is None:
+                continue
+
+            threshold = self.limits[name]
+
+            if value >= threshold:
+                alerts.append({
+                    "metric": name,
+                    "value": value,
+                    "threshold": threshold,
+                    "severity": "WARNING",
+                    "message": (
+                        f"{name.upper()} usage exceeded "
+                        f"the configured threshold."
+                    ),
+                })
+
+        return alerts
+
+    def report(self) -> dict[str, Any]:
+        """Build an exportable monitoring report."""
+        return {
+            "tool": "VOLTIX",
+            "version": VERSION,
+            "generated_at": timestamp(),
+            "sample_count": len(self.history),
+            "thresholds": self.limits,
+            "samples": self.history,
+        }
+
+
+def display_snapshot(data: dict[str, Any]) -> None:
+    """Print a formatted system snapshot."""
+    print("\n" + "=" * 58)
+    print("                         VOLTIX")
+    print("                  SYSTEM MONITORING")
+    print("=" * 58)
+
+    system = data["system"]
+    cpu = data["cpu"]
+    memory = data["memory"]
+    disk = data["disk"]
+
+    print(f"\nPlatform       : {system['platform']}")
+    print(f"Architecture   : {system['architecture']}")
+    print(f"Logical CPUs   : {system['logical_cpus']}")
+
+    print("\nCPU")
+    print("-" * 58)
+
+    if cpu.get("cpu_utilization") is not None:
+        print(
+            f"Usage          : "
+            f"{cpu['cpu_utilization']}%"
+        )
+    else:
+        print("Usage          : Unavailable")
+
+    if cpu.get("load_average"):
+        print(
+            f"Load Average   : "
+            f"{cpu['load_average']}"
+        )
+
+    if cpu.get("metric_note"):
+        print(f"Note           : {cpu['metric_note']}")
+
+    print("\nMEMORY")
+    print("-" * 58)
+
+    if "error" not in memory:
+        print(f"Total          : {memory['total']}")
+        print(f"Used           : {memory['used']}")
+        print(f"Available      : {memory['available']}")
+        print(f"Usage          : {memory['usage_percent']}%")
+    else:
+        print(f"Unavailable    : {memory['error']}")
+
+    print("\nDISK")
+    print("-" * 58)
+
+    if "error" not in disk:
+        print(f"Location       : {disk['path']}")
+        print(f"Total          : {disk['total']}")
+        print(f"Used           : {disk['used']}")
+        print(f"Free           : {disk['free']}")
+        print(f"Usage          : {disk['usage_percent']}%")
+    else:
+        print(f"Unavailable    : {disk['error']}")
+
+    print("\nALERTS")
+    print("-" * 58)
+
+    if data["alerts"]:
+        for alert in data["alerts"]:
+            print(
+                f"[{alert['severity']}] "
+                f"{alert['message']} "
+                f"({alert['value']}%)"
+            )
+    else:
+        print("No threshold alerts detected.")
+
+    print("\n" + "=" * 58)
+
+
+def export_json(
+    report: dict[str, Any],
+    destination: Path,
+) -> None:
+    """Save monitoring history as JSON."""
+    destination.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    destination.write_text(
+        json.dumps(
+            report,
+            indent=4,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    print(f"\n[OK] Report saved to: {destination}")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="voltix",
+        description="Cross-platform system monitoring engine.",
+    )
+
+    parser.add_argument(
+        "--watch",
+        action="store_true",
+        help="Enable continuous monitoring.",
+    )
+
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=2,
+        help="Sampling interval in seconds.",
+    )
+
+    parser.add_argument(
+        "--duration",
+        type=float,
+        default=0,
+        help="Monitoring duration in seconds. 0 means unlimited.",
+    )
+
+    parser.add_argument(
+        "--ram-limit",
+        type=float,
+        default=85,
+        help="RAM alert threshold percentage.",
+    )
+
+    parser.add_argument(
+        "--cpu-limit",
+        type=float,
+        default=90,
+        help="CPU alert threshold percentage.",
+    )
+
+    parser.add_argument(
+        "--disk-limit",
+        type=float,
+        default=90,
+        help="Disk alert threshold percentage.",
+    )
+
+    parser.add_argument(
+        "--json",
+        metavar="FILE",
+        help="Export monitoring history to JSON.",
+    )
+
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"VOLTIX {VERSION}",
+    )
+
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+
+    if args.interval <= 0:
+        print("Error: interval must be greater than zero.")
+        return 2
+
+    if args.duration < 0:
+        print("Error: duration cannot be negative.")
+        return 2
+
+    for name in ("ram_limit", "cpu_limit", "disk_limit"):
+        value = getattr(args, name)
+
+        if not 0 <= value <= 100:
+            print(f"Error: {name} must be between 0 and 100.")
+            return 2
+
+    monitor = Voltix(
+        ram_limit=args.ram_limit,
+        cpu_limit=args.cpu_limit,
+        disk_limit=args.disk_limit,
+    )
+
+    print(f"\nVOLTIX v{VERSION}")
+    print("Initializing system monitoring...")
+
+    start_time = time.monotonic()
+
+    try:
+        while True:
+            data = monitor.snapshot()
+
+            display_snapshot(data)
+
+            if not args.watch:
+                break
+
+            if (
+                args.duration > 0
+                and time.monotonic() - start_time >= args.duration
+            ):
+                break
+
+            time.sleep(args.interval)
+
+    except KeyboardInterrupt:
+        print("\nMonitoring stopped by user.")
+
+    if args.json:
+        export_json(
+            monitor.report(),
+            Path(args.json),
+        )
+
+    print("\nVOLTIX session completed.")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
